@@ -45,7 +45,18 @@ tail -n 3 ~/deploy.log
 
 `web` and `db` should be `Running`, and so should the three Prometheus pods. The last lines of the log should say `up to date`. If you see `BLOCKED`, `SKIPPED` or `FAILED` lines, fix those using Week 8 first.
 
-Start from a clean repository:
+If they are not running, then most likely your Kubernetes pods are running into issues such as disk pressure or memory pressure. This just means that your pods either lack the disk space they need from your VM or memory/RAM.
+
+This lab adds container images and backup files, and a VM with a nearly full disk stops running pods. Check yours:
+
+```
+df -h /
+```
+
+Look at the `Use%` column. Under 80% is fine. Over 80%, stop and read **If Your VM Runs Out of Disk Space** near the end of this page before you go on.
+
+
+After verifying your resources and the status of your pods, start from a clean repository:
 
 ```
 cd ~/inet4031-<your-username>
@@ -955,3 +966,102 @@ Plus answers to all nine discussion questions above, submitted in your Google Do
 Your loop now sees the data and protects it. Prometheus reports whether the database is up, how big it is and how many rows each table holds, and a backup runs every few minutes, is checked every time, and has a copy on your own computer. You also practiced the recovery and measured it, which is the only way to know a backup works. The checkpoint above lists what is still open: backups that are not encrypted, a copy that depends on you, and no alert when something stops.
 
 Anything you build from here goes through the same path, so next week's pull requests meet the ruleset, the scan and the approval step on the way in. Keep this week's exporter, scripts, cron jobs and backups in place, along with the gate, the ruleset and Week 7's script and cron job.
+
+---
+
+## If Your VM Runs Out of Disk Space
+
+When the VM's disk gets close to full, Kubernetes puts a `disk-pressure` taint on the node, and a tainted node refuses to start any new pod. A VM that was 88% full was already refusing pods on ours. The signs are pods stuck in `Pending`, old pods marked `Evicted`, and a deploy that never finishes. Run these to confirm:
+
+```
+df -h /
+kubectl describe node | grep -E "Taints|DiskPressure"
+```
+
+If `Taints` shows `node.kubernetes.io/disk-pressure:NoSchedule`, or `DiskPressure` says `True`, the disk is the problem. Restarting pods will not help until you free space, because the new pods have nowhere they are allowed to go.
+
+### Step 1: Look for space you already have
+
+Your VM's disk is split into a pool of space and a volume carved out of that pool. The installer often carves out less than the whole pool, so unused space may be sitting there. Check:
+
+```
+sudo vgs
+```
+
+You will see something like this:
+
+```
+  VG        #PV #LV #SN Attr   VSize   VFree
+  ubuntu-vg   1   1   0 wz--n- <36.95g <2.77g
+```
+
+The `VFree` column is the space in the pool that is not yet given to your VM's root volume. If it shows more than about 1G, use it. If it shows `0`, go to Step 3.
+
+### Step 2: Add that space to the root volume
+
+This takes a few seconds, runs while the VM is up, and deletes nothing:
+
+```
+sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv
+df -h /
+```
+
+`df` should now show a larger `Size` and a lower `Use%`. On one lab VM it went from 19G at 88% to 34G at 48%. This only uses space your virtual machine was already given. It cannot take space from your laptop.
+
+> **⚠️ If `lvextend` says the volume or the path was not found,** run `sudo lvs` and look at the `LV` and `VG` names, then tell your TA/professor. Do not guess at the names.
+
+### Step 3: If there is no free space, clear the safe things
+
+```
+sudo du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -6
+sudo apt clean
+sudo journalctl --vacuum-size=100M
+docker builder prune -f
+docker image prune -f
+df -h /
+```
+
+The first command shows what is using the space. The others remove package downloads, old logs, build cache, and unused untagged images. Keep going until `Use%` is comfortably under 80%.
+
+> **⚠️ Do not run these, even if a search result suggests them:**
+>
+> - `docker system prune -a` or `docker image prune -a`. They delete your `week-4-web` image, and the web app cannot start without it.
+> - `sudo k3s crictl rmi --prune`. It removes the images k3s has cached.
+> - Anything under `/var/lib/rancher`. Your database volume lives there.
+> - `tofu destroy`, or deleting the `db-data` claim. Both delete your database.
+
+If you are still short after this, stop and ask your TA/professor, because the VM's disk may need to be enlarged from VirtualBox or UTM.
+
+### Step 4: Let the pods come back
+
+The taint does not clear the moment space returns. The kubelet waits up to five minutes. Check it:
+
+```
+kubectl describe node | grep -E "Taints|DiskPressure"
+```
+
+You want `Taints: <none>` and `DiskPressure False`. To skip the wait, run `sudo systemctl restart k3s`, give it a minute or two, and check again. Restarting k3s does not touch your data.
+
+Once the taint is gone, the `Pending` pods start by themselves, so do not delete them. You can clear out the old dead ones, which is safe:
+
+```
+kubectl delete pods --all-namespaces --field-selector=status.phase=Failed
+kubectl delete pods --all-namespaces --field-selector=status.phase=Succeeded
+kubectl get pods
+kubectl get pods --namespace monitoring
+kubectl get pvc
+```
+
+After a few minutes `web`, `db` and the three Prometheus pods should be `Running`, and `db-data` should still say `Bound`, which means your data was never touched.
+
+> **⚠️ If `web` shows `ErrImagePull` or `ImagePullBackOff`,** the web image was removed from k3s while the disk was full. Put it back, as in Week 5 Part 5:
+>
+> ```
+> docker save week-4-web:latest -o /tmp/web-image.tar
+> sudo k3s ctr images import /tmp/web-image.tar
+> rm /tmp/web-image.tar
+> ```
+>
+> If `docker images` does not list `week-4-web` either, run `docker compose build web` in your `week-4/` folder first.
+
+---
